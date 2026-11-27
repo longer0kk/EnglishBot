@@ -3,36 +3,25 @@ import datetime
 import random
 import json
 from aiogram import Bot
-from aiogram.fsm.storage.base import StorageKey
-from aiogram.fsm.context import FSMContext
 from zoneinfo import ZoneInfo
 
 import config
 import database
 import ai_logic
-from config import QuizStates
+import handlers
 
 task_queue = asyncio.Queue()
 
-# In-memory daily schedule list. Each element is a dict:
-# {
-#     "task_type": "word" | "tense",
-#     "item_id": int (word ID) | str (tense name),
-#     "scheduled_time": datetime.datetime,
-#     "status": "pending" | "queued" | "sent"
-# }
 daily_tasks = []
 
-# Timestamp when the last proactive message was sent
 last_sent_time = datetime.datetime.min
 
-# Keep track of the date we last generated the schedule
 last_schedule_date = None
 last_reset_date = None
+last_story_date = None
 
 
 async def clear_task_queue():
-    """Empties the global task queue."""
     while not task_queue.empty():
         try:
             task_queue.get_nowait()
@@ -42,81 +31,98 @@ async def clear_task_queue():
     print("🗑️ Task queue has been cleared (Daily 3:00 AM reset).")
 
 
+async def refill_new_words():
+    settings = await database.get_settings()
+    threshold = settings.new_words_per_day + 3
+    current_new_count = await database.count_new_words()
+    if current_new_count >= threshold:
+        return
+
+    needed = max(5, (settings.new_words_per_day + 5) - current_new_count)
+    existing_words = await database.get_all_existing_words_list()
+    generated = await ai_logic.generate_new_b1_words(existing_words, count=needed)
+    added_count = 0
+    for item in generated:
+        await database.add_word(
+            word=item["word"],
+            translation=item["translation"],
+            description=item["description"],
+            status="new"
+        )
+        added_count += 1
+    if added_count > 0:
+        print(f"✨ Auto-refilled {added_count} new B1-B2 words into database.")
+
+
 async def generate_daily_schedule():
-    """Generates the schedule of word reviews and tense tasks for the current day."""
     global daily_tasks
     daily_tasks = []
-    
+
     print("Generating daily schedule...")
-    
-    # Fetch settings dynamically from the database
+
+    await refill_new_words()
+
     settings = await database.get_settings()
     words_per_day = settings.words_per_day
+    new_words_per_day = settings.new_words_per_day
     tenses_per_day = settings.tenses_per_day
     tense_weights_dict = json.loads(settings.tense_weights)
-    
-    # 1. Fetch due words from the database
-    due_words = await database.get_due_words(words_per_day)
-    
-    # 2. Pick random tenses using the probability weights
-    tenses_pool = list(tense_weights_dict.keys())
-    tense_weights = list(tense_weights_dict.values())
-    selected_tenses = random.choices(
-        tenses_pool, 
-        weights=tense_weights, 
-        k=tenses_per_day
-    )
-    
-    # Combine tasks into a single pool
+
+    due_words = await database.get_due_words(words_per_day) if words_per_day > 0 else []
+    new_words = await database.get_new_words(new_words_per_day) if new_words_per_day > 0 else []
+
+    selected_tenses = []
+    if tenses_per_day > 0 and tense_weights_dict:
+        tenses_pool = list(tense_weights_dict.keys())
+        tense_weights = list(tense_weights_dict.values())
+        if sum(tense_weights) > 0:
+            selected_tenses = random.choices(
+                tenses_pool,
+                weights=tense_weights,
+                k=tenses_per_day
+            )
+
     tasks_pool = []
     for word in due_words:
         tasks_pool.append({"task_type": "word", "item_id": word.id})
+    for word in new_words:
+        tasks_pool.append({"task_type": "new_word", "item_id": word.id})
     for tense_name in selected_tenses:
         tasks_pool.append({"task_type": "tense", "item_id": tense_name})
-        
-    N = len(tasks_pool)
-    if N == 0:
+
+    n_tasks = len(tasks_pool)
+    if n_tasks == 0:
         print("No tasks to schedule for today.")
         return
-        
-    # Shuffle tasks to mix words and tenses randomly
+
     random.shuffle(tasks_pool)
-    
-    # 3. Calculate timing offsets within active hours
+
     now = datetime.datetime.now(ZoneInfo("Europe/Kyiv"))
     start_dt = now.replace(hour=config.ACTIVE_HOURS[0], minute=0, second=0, microsecond=0)
     end_dt = now.replace(hour=config.ACTIVE_HOURS[1], minute=0, second=0, microsecond=0)
-    
-    # If the bot is started late in the day, adjust start time to now + 5 minutes
+
     if now > start_dt:
         start_dt = now + datetime.timedelta(minutes=5)
-        
-    # Calculate available timeframe in minutes
+
     total_minutes = int((end_dt - start_dt).total_seconds() / 60)
-    
-    # Spacing algorithm enforcing MIN_GAP_MINUTES
+
     min_gap = settings.min_gap_minutes
-    required_gap_space = (N - 1) * min_gap
-    
+    required_gap_space = (n_tasks - 1) * min_gap
+
     if total_minutes <= 0:
-        # If we are past the active hours, schedule them tomorrow (or print warning)
         print("Warning: Currently outside active training hours. Scheduling will resume tomorrow.")
         return
-        
+
     if total_minutes < required_gap_space:
-        # Fallback: divide the available window evenly without random offsets
         print("Warning: Active hours window is too small for the minimum gap. Spacing evenly.")
-        step = max(1, total_minutes // N)
-        scheduled_minutes = [step * i for i in range(N)]
+        step = max(1, total_minutes // n_tasks)
+        scheduled_minutes = [step * i for i in range(n_tasks)]
     else:
-        # Generate N sorted random points in the remaining free time
         free_time = total_minutes - required_gap_space
-        offsets = [random.randint(0, free_time) for _ in range(N)]
+        offsets = [random.randint(0, free_time) for _ in range(n_tasks)]
         offsets.sort()
-        # Add spacing gaps
-        scheduled_minutes = [offsets[i] + i * min_gap for i in range(N)]
-        
-    # Build schedule list
+        scheduled_minutes = [offsets[i] + i * min_gap for i in range(n_tasks)]
+
     for i, task_data in enumerate(tasks_pool):
         task_time = start_dt + datetime.timedelta(minutes=scheduled_minutes[i])
         daily_tasks.append({
@@ -129,142 +135,114 @@ async def generate_daily_schedule():
 
 
 async def send_task(bot: Bot, dp, task: dict):
-    """Puts a task into the global task queue."""
     task["status"] = "queued"
     task_queue.put_nowait(task)
 
 
-async def _execute_send_task(bot: Bot, state, user_id: int, task: dict) -> bool:
-    """Internal helper to render and transmit a task to the user."""
+async def _execute_send_task(bot: Bot, user_id: int, task: dict) -> bool:
     global last_sent_time
-    
+
     if task["task_type"] == "word":
         word_entry = await database.get_word_by_id(task["item_id"])
-        if not word_entry:
+        if not word_entry or word_entry.status != "learning":
             task["status"] = "failed"
-            return True  # Word was deleted in the meantime
-            
-        message_text = (
-            f"🔔 <b>Spaced Repetition Review!</b>\n\n"
-            f"Translate the following word to Ukrainian:\n"
-            f"👉 <b>{word_entry.word.upper()}</b>"
-        )
+            return True
+
         try:
-            await bot.send_message(chat_id=user_id, text=message_text, parse_mode="HTML")
-            await state.set_state(QuizStates.waiting_for_word_translation)
-            await state.update_data(word_id=word_entry.id)
+            await handlers.send_word_review(bot, user_id, word_entry)
             task["status"] = "sent"
             last_sent_time = datetime.datetime.now()
             print(f"Sent word review task: {word_entry.word}")
             return True
         except Exception as e:
             print(f"Failed to send word review task ({word_entry.word}): {e}")
-            await state.clear()
             return False
-            
+
+    elif task["task_type"] == "new_word":
+        word_entry = await database.get_word_by_id(task["item_id"])
+        if not word_entry or word_entry.status != "new":
+            task["status"] = "failed"
+            return True
+
+        try:
+            await handlers.send_word_intro(bot, user_id, word_entry)
+            task["status"] = "sent"
+            last_sent_time = datetime.datetime.now()
+            print(f"Sent new word intro task: {word_entry.word}")
+            return True
+        except Exception as e:
+            print(f"Failed to send new word intro task ({word_entry.word}): {e}")
+            return False
+
     elif task["task_type"] == "tense":
         tense_name = task["item_id"]
         settings = await database.get_settings()
         fill_in_blank_percentage = settings.fill_in_blank_percentage
-        
         task_type = "fill_in_the_blank" if random.randint(1, 100) <= fill_in_blank_percentage else "guess_the_tense"
-        
+
         try:
-            task_details = await ai_logic.generate_tense_task(tense_name, task_type)
-        except Exception as e:
-            print(f"Error generating tense task ({tense_name}): {e}")
-            return False
-        
-        if task_details["task_type"] == "fill_in_the_blank":
-            message_text = (
-                f"📝 <b>Grammar Practice: Fill in the blank!</b>\n\n"
-                f"Sentence:\n👉 {task_details['sentence']}\n\n"
-                f"(Type the correct form of the verb. If the form is identical to the base verb in brackets, just type that verb)"
-            )
-        else:  # guess_the_tense
-            message_text = (
-                f"🔍 <b>Grammar Practice: Guess the Tense!</b>\n\n"
-                f"Analyze this sentence:\n"
-                f"👉 \"{task_details['sentence']}\"\n\n"
-                f"(Type the name of the tense, e.g., 'Present Simple' or 'Past Continuous')"
-            )
-            
-        try:
-            await bot.send_message(chat_id=user_id, text=message_text, parse_mode="HTML")
-            await state.set_state(QuizStates.waiting_for_tense_answer)
-            await state.update_data(
-                tense_name=tense_name,
-                task_type=task_details["task_type"],
-                sentence=task_details["sentence"],
-                correct_answer=task_details["correct_answer"]
-            )
+            await handlers.send_tense_quiz(bot, user_id, tense_name, task_type)
             task["status"] = "sent"
             last_sent_time = datetime.datetime.now()
-            print(f"Sent tense practice task ({tense_name}): {task_details['sentence']}")
+            print(f"Sent tense practice task ({tense_name})")
             return True
         except Exception as e:
             print(f"Failed to send tense task ({tense_name}): {e}")
-            await state.clear()
             return False
 
     return False
 
 
-async def queue_worker(bot: Bot, dp):
-    """Background worker continuously processing tasks from task_queue."""
+async def queue_worker(bot: Bot):
     print("Queue worker started...")
     user_id = config.ADMIN_ID
-    
+
     while True:
         task_data = await task_queue.get()
         try:
-            state = dp.fsm.resolve_context(bot=bot, chat_id=user_id, user_id=user_id)
-            
-            # If user is busy with FSM state, quietly wait 30 seconds WITHOUT logging anything to avoid log spam
-            while await state.get_state() is not None:
-                await asyncio.sleep(30)
-                
-            # Once state is None, process and send the task to the user
-            await _execute_send_task(bot, state, user_id, task_data)
+            await _execute_send_task(bot, user_id, task_data)
         except Exception as e:
             print(f"Error in queue_worker processing task: {e}")
         finally:
             task_queue.task_done()
 
 
-async def scheduler_loop(bot: Bot, dp):
-    """Background loop checking the schedule and pushing due tasks to task_queue."""
-    global daily_tasks, last_schedule_date, last_reset_date
-    
+async def scheduler_loop(bot: Bot, dp=None):
+    global daily_tasks, last_schedule_date, last_reset_date, last_story_date
+
     print("Scheduler loop started...")
-    
-    # Start the queue_worker background task
-    asyncio.create_task(queue_worker(bot, dp))
-    
+
+    asyncio.create_task(queue_worker(bot))
+
     while True:
         try:
             now = datetime.datetime.now(ZoneInfo("Europe/Kyiv"))
             current_date = now.date()
-            
-            # Daily task queue reset trigger at 03:00 AM
+
             if now.time() >= datetime.time(3, 0) and last_reset_date != current_date:
                 await clear_task_queue()
                 last_reset_date = current_date
-                
-            # 1. Daily schedule generation trigger at 08:55 AM
+
             if now.time() >= datetime.time(8, 55) and last_schedule_date != current_date:
                 await generate_daily_schedule()
                 last_schedule_date = current_date
-                
-            # 2. Check for newly due tasks and push them to task_queue
+
+            if now.time() >= datetime.time(config.STORY_HOUR, 0) and last_story_date != current_date:
+                last_story_date = current_date
+                try:
+                    sent = await handlers.send_daily_story(bot, config.ADMIN_ID)
+                    if sent:
+                        print("Sent daily micro-story.")
+                except Exception as e:
+                    print(f"Failed to send daily micro-story: {e}")
+
             for task in daily_tasks:
                 if task["status"] == "pending" and task["scheduled_time"] <= now:
                     task["status"] = "queued"
                     task_queue.put_nowait(task)
                     print(f"Task queued: {task['task_type']} ({task['item_id']})")
-                        
+
         except Exception as e:
             print(f"Error in scheduler_loop: {e}")
-            
-        # Sleep for 5 seconds between checks to respond quickly
+
         await asyncio.sleep(5)

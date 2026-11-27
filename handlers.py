@@ -1,37 +1,210 @@
-import datetime
 import random
 import json
-from aiogram import Router, F
+import re
+import uuid
+import html
+from aiogram import Bot, Router, F
 from aiogram.filters import Command
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup
 from aiogram.fsm.context import FSMContext
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 import config
 import database
 import ai_logic
-from config import QuizStates, SettingsStates
+from config import SettingsStates
 
-# Initialize the main router
 router = Router()
 
-# Security: Restrict all message handlers in this router to the ADMIN_ID
 router.message.filter(F.from_user.id == config.ADMIN_ID)
+router.callback_query.filter(F.from_user.id == config.ADMIN_ID)
+
+active_quizzes: dict[str, dict] = {}
+
+
+def _clean_button_text(text: str) -> str:
+    cleaned = re.sub(r"[\(\)]", "", str(text))
+    cleaned = re.sub(
+        r"[\U00010000-\U0010ffff\u2600-\u27bf\u2300-\u23ff\ufe0f\u200d]",
+        "",
+        cleaned
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > 60:
+        cleaned = cleaned[:57].rstrip() + "..."
+    return cleaned or "Option"
+
+
+def _store_quiz(payload: dict) -> str:
+    if len(active_quizzes) >= 500:
+        oldest_key = next(iter(active_quizzes))
+        active_quizzes.pop(oldest_key, None)
+    token = uuid.uuid4().hex[:10]
+    active_quizzes[token] = payload
+    return token
+
+
+def _build_quiz_keyboard(prefix: str, token: str, options: list[str]) -> InlineKeyboardMarkup:
+    cleaned_options = [_clean_button_text(opt) for opt in options]
+    builder = InlineKeyboardBuilder()
+    for idx, label in enumerate(cleaned_options):
+        builder.button(text=label, callback_data=f"{prefix}:{token}:{idx}")
+    builder.button(text="I do not know", callback_data=f"{prefix}:{token}:idk")
+    if all(len(label) <= 20 for label in cleaned_options):
+        builder.adjust(2, 2, 1)
+    else:
+        builder.adjust(1)
+    return builder.as_markup()
+
+
+def get_cancel_setting_keyboard() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="Cancel", callback_data="cancel_setting")
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+async def send_word_intro(bot: Bot, chat_id: int, word_entry) -> bool:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="Learn", callback_data=f"intro:{word_entry.id}:learn")
+    builder.button(text="Skip", callback_data=f"intro:{word_entry.id}:skip")
+    builder.adjust(2)
+
+    text = (
+        f"✨ <b>New Word Discovery</b>\n\n"
+        f"Word: <b>{html.escape(word_entry.word.upper())}</b>\n"
+        f"Translation: <b>{html.escape(word_entry.translation)}</b>\n"
+        f"Example: {html.escape(word_entry.description)}\n\n"
+        f"Do you want to add this word to your learning stream?"
+    )
+    await bot.send_message(
+        chat_id=chat_id,
+        text=text,
+        reply_markup=builder.as_markup(),
+        parse_mode="HTML"
+    )
+    return True
+
+
+async def send_word_review(bot: Bot, chat_id: int, word_entry) -> bool:
+    quiz_data = await ai_logic.generate_word_quiz_options(
+        word_entry.word, word_entry.translation
+    )
+    options = quiz_data["options"]
+    correct_index = quiz_data["correct_index"]
+
+    token = _store_quiz({
+        "type": "word",
+        "word_id": word_entry.id,
+        "word": word_entry.word,
+        "translation": word_entry.translation,
+        "description": word_entry.description,
+        "options": options,
+        "correct_index": correct_index
+    })
+
+    keyboard = _build_quiz_keyboard("wans", token, options)
+    text = (
+        f"🔔 <b>Spaced Repetition Review</b>\n\n"
+        f"Choose the Ukrainian translation for:\n"
+        f"👉 <b>{html.escape(word_entry.word.upper())}</b>"
+    )
+    await bot.send_message(
+        chat_id=chat_id,
+        text=text,
+        reply_markup=keyboard,
+        parse_mode="HTML"
+    )
+    return True
+
+
+async def send_tense_quiz(bot: Bot, chat_id: int, tense_name: str, task_type: str) -> bool:
+    task_details = await ai_logic.generate_tense_task(tense_name, task_type)
+    options = task_details["options"]
+    correct_index = task_details["correct_index"]
+
+    token = _store_quiz({
+        "type": "tense",
+        "tense_name": tense_name,
+        "task_type": task_details["task_type"],
+        "sentence": task_details["sentence"],
+        "options": options,
+        "correct_index": correct_index,
+        "correct_answer": task_details["correct_answer"],
+        "explanation": task_details["explanation"]
+    })
+
+    keyboard = _build_quiz_keyboard("tans", token, options)
+    if task_details["task_type"] == "fill_in_the_blank":
+        text = (
+            f"📝 <b>Grammar Practice: Fill in the Blank</b>\n\n"
+            f"Sentence:\n👉 {html.escape(task_details['sentence'])}\n\n"
+            f"Choose the correct verb form:"
+        )
+    else:
+        text = (
+            f"🔍 <b>Grammar Practice: Guess the Tense</b>\n\n"
+            f"Sentence:\n👉 \"{html.escape(task_details['sentence'])}\"\n\n"
+            f"Choose the correct tense:"
+        )
+
+    await bot.send_message(
+        chat_id=chat_id,
+        text=text,
+        reply_markup=keyboard,
+        parse_mode="HTML"
+    )
+    return True
+
+
+async def send_daily_story(bot: Bot, chat_id: int) -> bool:
+    words = await database.get_learning_words_sample(limit=4)
+    if not words:
+        return False
+
+    story_data = await ai_logic.generate_daily_story(words)
+    story_text = story_data.get("story", "")
+    translation_text = story_data.get("translation", "")
+    if not story_text:
+        return False
+
+    word_pairs = [{"word": w.word, "translation": w.translation} for w in words]
+    token = _store_quiz({
+        "type": "story",
+        "story": story_text,
+        "translation": translation_text,
+        "words": word_pairs
+    })
+
+    builder = InlineKeyboardBuilder()
+    builder.button(text="Show translation", callback_data=f"story:{token}")
+    builder.adjust(1)
+
+    text = f"📖 <b>Daily Micro-Story</b>\n\n{story_text}"
+    await bot.send_message(
+        chat_id=chat_id,
+        text=text,
+        reply_markup=builder.as_markup(),
+        parse_mode="HTML"
+    )
+    return True
 
 
 @router.message(Command("start"))
 async def cmd_start(message: Message):
-    """Sends the welcome message and instructions."""
     await message.answer(
         "👋 <b>Welcome to your Personal English Learning Bot!</b>\n\n"
-        "This bot helps you master English vocabulary and grammar through two systems:\n\n"
-        "1️⃣ <b>Spaced Repetition System</b>: Send me any English word. I will use AI to fetch its translation and context, then schedule daily reviews.\n"
-        "2️⃣ <b>Grammar Trainer</b>: Bot will send daily quizzes for 12 English tenses, with AI-powered feedback if you make mistakes.\n\n"
+        "This bot helps you master English vocabulary and grammar through interactive, non-blocking quizzes:\n\n"
+        "1️⃣ <b>Spaced Repetition System</b>: Automatically introduces B1-B2 words, lets you add custom words by typing them, and schedules multiple-choice reviews.\n"
+        "2️⃣ <b>Grammar Trainer</b>: Daily multiple-choice quizzes for all 12 English tenses with AI explanations.\n"
+        "3️⃣ <b>Daily Micro-Story</b>: Short B1-B2 stories built from your active learning words.\n\n"
         "📋 <b>Available Commands</b>:\n"
         "• /help - Show instruction details\n"
         "• /stats - Check your learning progress\n"
         "• /practiceword - Review a due word immediately\n"
         "• /practicetense - Practice a tense task immediately\n"
+        "• /story - Generate a micro-story now\n"
+        "• /settings - Configure daily limits and weights\n"
         "• /trigger - Manually generate today's learning schedule",
         parse_mode="HTML"
     )
@@ -39,17 +212,18 @@ async def cmd_start(message: Message):
 
 @router.message(Command("help"))
 async def cmd_help(message: Message):
-    """Sends detailed instruction description."""
     await message.answer(
         "📖 <b>How to use this Bot</b>:\n\n"
-        "• <b>Adding Words</b>: Just type any English word (e.g., meticulous) and send it. The bot will automatically translate it and save it.\n"
-        "• <b>Answering Tasks</b>: When the bot sends you a quiz, simply reply by typing the answer. No buttons or suggestions are used to promote active recall.\n"
-        "• <b>Scheduler</b>: The bot compiles your tasks at 08:55 AM daily and spaces them across active hours. If you are busy, tasks wait in a queue and are dispatched 7 seconds after you become free.\n\n"
+        "• <b>Adding Words</b>: Just type any English word or phrase and send it. The bot will translate it and add it to your learning stream.\n"
+        "• <b>Answering Tasks</b>: Every quiz is self-contained with inline buttons. You can answer older messages anytime without blocking new ones.\n"
+        "• <b>Scheduler</b>: At 08:55 AM daily, the bot refills new B1-B2 words if needed and spaces reviews, new words, and tense tasks across active hours. A daily micro-story arrives at 19:00.\n\n"
         "📋 <b>Available Commands</b>:\n"
         "• /help - Show instruction details\n"
         "• /stats - Check your learning progress\n"
         "• /practiceword - Review a due word immediately\n"
         "• /practicetense - Practice a tense task immediately\n"
+        "• /story - Generate a micro-story now\n"
+        "• /settings - Configure daily limits and weights\n"
         "• /trigger - Manually generate today's learning schedule",
         parse_mode="HTML"
     )
@@ -57,34 +231,34 @@ async def cmd_help(message: Message):
 
 @router.message(Command("stats"))
 async def cmd_stats(message: Message):
-    """Shows statistics of learned vocabulary."""
     stats = await database.get_db_stats()
-    
+
     stages_text = ""
     for stage in sorted(stats["stages"].keys()):
         count = stats["stages"][stage]
         interval = config.SRS_INTERVALS.get(stage, 120)
         stages_text += f"• Stage {stage} ({interval} days): <b>{count}</b> words\n"
-        
+
     if not stages_text:
-        stages_text = "No words saved yet."
-        
+        stages_text = "No words in learning stream yet."
+
     await message.answer(
         f"📊 <b>Your Learning Stats</b>:\n\n"
         f"• Total words in database: <b>{stats['total_words']}</b>\n"
-        f"• Words due for review today: <b>{stats['due_words']}</b>\n\n"
-        f"📋 <b>SRS Stages Breakdown</b>:\n{stages_text}",
+        f"• New words waiting: <b>{stats['new_words']}</b>\n"
+        f"• Learning words: <b>{stats['learning_words']}</b>\n"
+        f"• Mastered words: <b>{stats['mastered_words']}</b>\n"
+        f"• Due for review now: <b>{stats['due_words']}</b>\n\n"
+        f"📋 <b>Learning SRS Stages</b>:\n{stages_text}",
         parse_mode="HTML"
     )
 
 
 @router.message(Command("trigger"))
 async def cmd_trigger(message: Message):
-    """Manually triggers daily schedule generation."""
     import scheduler
     await scheduler.generate_daily_schedule()
-    
-    # Calculate scheduled count
+
     pending_count = len([t for t in scheduler.daily_tasks if t["status"] == "pending"])
     await message.answer(
         f"🔄 <b>Schedule Generated!</b>\n\n"
@@ -95,231 +269,243 @@ async def cmd_trigger(message: Message):
 
 @router.message(Command("cancel"))
 async def cmd_cancel(message: Message, state: FSMContext):
-    """Cancels any current active state/task."""
     current_state = await state.get_state()
     if current_state is None:
-        await message.answer("ℹ️ No active task or action to cancel.")
+        await message.answer("ℹ️ No active setting input to cancel.")
     else:
         await state.clear()
-        await message.answer("❌ Current active task has been cancelled.")
+        await message.answer("❌ Current action has been cancelled.")
 
 
 @router.message(Command("practiceword"))
-async def cmd_practice_word(message: Message, state: FSMContext):
-    """Forces an immediate manual word review if any is due."""
-    current_state = await state.get_state()
-    if current_state is not None:
-        await message.answer("⚠️ You are currently in an active task. Please answer it first or send /cancel!")
-        return
-        
+async def cmd_practice_word(message: Message):
     due_words = await database.get_due_words(1)
     if not due_words:
         await message.answer("✅ No words are currently due for review! Add some new words or wait for the next scheduled review.")
         return
-        
-    word_entry = due_words[0]
-    
+
     try:
-        await message.answer(
-            f"🔔 <b>Spaced Repetition Review!</b>\n\n"
-            f"Translate this word to Ukrainian:\n"
-            f"👉 <b>{word_entry.word.upper()}</b>",
-            parse_mode="HTML"
-        )
-        await state.set_state(QuizStates.waiting_for_word_translation)
-        await state.update_data(word_id=word_entry.id)
+        await send_word_review(message.bot, message.chat.id, due_words[0])
     except Exception as e:
-        print(f"Error sending manual word review: {e}")
-        await state.clear()
+        await message.answer(f"⚠️ Error sending word review: {e}")
 
 
 @router.message(Command("practicetense"))
-async def cmd_practice_tense(message: Message, state: FSMContext):
-    """Forces an immediate random tense practice task."""
-    current_state = await state.get_state()
-    if current_state is not None:
-        await message.answer("⚠️ You are currently in an active task. Please answer it first or send /cancel!")
-        return
-        
-    # Load settings from database
+async def cmd_practice_tense(message: Message):
     settings = await database.get_settings()
     tense_weights_dict = json.loads(settings.tense_weights)
     fill_in_blank_percentage = settings.fill_in_blank_percentage
-    
-    # Select random tense
+
     tenses_pool = list(tense_weights_dict.keys())
     tense_weights = list(tense_weights_dict.values())
     tense_name = random.choices(tenses_pool, weights=tense_weights, k=1)[0]
-    
-    # Python decides task_type beforehand based on split percentage settings
     task_type = "fill_in_the_blank" if random.randint(1, 100) <= fill_in_blank_percentage else "guess_the_tense"
-    
-    # Generate task details
+
     try:
-        task_details = await ai_logic.generate_tense_task(tense_name, task_type)
+        await send_tense_quiz(message.bot, message.chat.id, tense_name, task_type)
     except Exception as e:
         await message.answer(f"⚠️ Error generating grammar task: {e}")
+
+
+@router.message(Command("story"))
+async def cmd_story(message: Message):
+    try:
+        sent = await send_daily_story(message.bot, message.chat.id)
+        if not sent:
+            await message.answer("ℹ️ You need at least one word in your learning stream to generate a story.")
+    except Exception as e:
+        await message.answer(f"⚠️ Error generating story: {e}")
+
+
+@router.callback_query(F.data.startswith("intro:"))
+async def process_word_intro_callback(callback: CallbackQuery):
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        await callback.answer("Invalid action.")
         return
-    
-    if task_details["task_type"] == "fill_in_the_blank":
-        message_text = (
-            f"📝 <b>Grammar Practice: Fill in the blank!</b>\n\n"
-            f"Sentence:\n👉 {task_details['sentence']}\n\n"
-            f"(Type the correct form of the verb. If the form is identical to the base verb, just type that)"
+
+    try:
+        word_id = int(parts[1])
+    except ValueError:
+        await callback.answer("Invalid word.")
+        return
+
+    action = parts[2]
+    learn = action == "learn"
+    word_entry = await database.activate_new_word(word_id, learn=learn)
+    if not word_entry:
+        await callback.answer("Word not found.")
+        return
+
+    if learn:
+        text = (
+            f"✅ <b>Added to Learning Stream</b>\n\n"
+            f"Word: <b>{html.escape(word_entry.word.upper())}</b>\n"
+            f"Translation: <b>{html.escape(word_entry.translation)}</b>\n"
+            f"Example: {html.escape(word_entry.description)}\n\n"
+            f"📅 First review scheduled for <b>{word_entry.next_review_datetime.strftime('%Y-%m-%d %H:%M')}</b>."
         )
     else:
-        message_text = (
-            f"🔍 <b>Grammar Practice: Guess the Tense!</b>\n\n"
-            f"Analyze this sentence:\n"
-            f"👉 \"{task_details['sentence']}\"\n\n"
-            f"(Type the name of the tense)"
+        text = (
+            f"⏭ <b>Word Skipped</b>\n\n"
+            f"Word: <b>{html.escape(word_entry.word.upper())}</b>\n"
+            f"Translation: {html.escape(word_entry.translation)}\n\n"
+            f"Marked as ignored. It will not be shown again."
         )
-        
-    try:
-        await message.answer(message_text, parse_mode="HTML")
-        await state.set_state(QuizStates.waiting_for_tense_answer)
-        await state.update_data(
-            tense_name=tense_name,
-            task_type=task_details["task_type"],
-            sentence=task_details["sentence"],
-            correct_answer=task_details["correct_answer"]
+
+    await callback.message.edit_text(text, parse_mode="HTML")
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("wans:"))
+async def process_word_quiz_callback(callback: CallbackQuery):
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        await callback.answer("Invalid quiz data.")
+        return
+
+    token = parts[1]
+    choice = parts[2]
+    quiz = active_quizzes.pop(token, None)
+    if not quiz:
+        await callback.answer("This quiz was already answered or expired.")
+        return
+
+    if choice == "idk":
+        is_correct = False
+        chosen_text = "I do not know"
+    else:
+        try:
+            selected_index = int(choice)
+            is_correct = selected_index == quiz["correct_index"]
+            chosen_text = quiz["options"][selected_index] if 0 <= selected_index < len(quiz["options"]) else ""
+        except ValueError:
+            is_correct = False
+            chosen_text = ""
+
+    updated_word = await database.update_word_review(quiz["word_id"], correct=is_correct)
+
+    if updated_word:
+        next_review_str = updated_word.next_review_datetime.strftime("%Y-%m-%d %H:%M")
+        stage_num = updated_word.interval_stage
+        status_line = (
+            f"🏆 Status: <b>Mastered</b>"
+            if updated_word.status == "mastered"
+            else f"📈 SRS Stage: <b>{stage_num}</b>\n📅 Next review: <b>{next_review_str}</b>"
         )
-    except Exception as e:
-        print(f"Error sending manual tense practice: {e}")
-        await state.clear()
+    else:
+        status_line = "ℹ️ Word entry is no longer in database."
+
+    if is_correct:
+        header = "✅ <b>Correct!</b>"
+    else:
+        header = f"❌ <b>Incorrect.</b> Your choice: {html.escape(chosen_text)}"
+
+    text = (
+        f"{header}\n\n"
+        f"Word: <b>{html.escape(quiz['word'].upper())}</b>\n"
+        f"Translation: <b>{html.escape(quiz['translation'])}</b>\n"
+        f"Context: {html.escape(quiz['description'])}\n\n"
+        f"{status_line}"
+    )
+
+    await callback.message.edit_text(text, parse_mode="HTML")
+    await callback.answer()
 
 
-# FSM Handler: Word Review
-@router.message(QuizStates.waiting_for_word_translation)
-async def process_word_review(message: Message, state: FSMContext):
-    """Processes user's input for word reviews."""
-    if not message.text:
-        await message.answer("Please reply with a text translation.")
+@router.callback_query(F.data.startswith("tans:"))
+async def process_tense_quiz_callback(callback: CallbackQuery):
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        await callback.answer("Invalid quiz data.")
         return
-        
-    data = await state.get_data()
-    word_id = data.get("word_id")
-    if not word_id:
-        await state.clear()
-        await message.answer("Session expired. Please try again.")
+
+    token = parts[1]
+    choice = parts[2]
+    quiz = active_quizzes.pop(token, None)
+    if not quiz:
+        await callback.answer("This quiz was already answered or expired.")
         return
-        
-    word_entry = await database.get_word_by_id(word_id)
-    if not word_entry:
-        await message.answer("Error: Word not found in database.")
-        await state.clear()
-        return
-        
-    user_answer = message.text.strip().lower()
-    
-    try:
-        # Clean and split the correct translation to handle multiple synonyms (e.g. split by commas, slashes, semicolons)
-        temp_translation = word_entry.translation.replace(';', ',').replace('/', ',')
-        parts = [p.strip().lower() for p in temp_translation.split(',')]
-        
-        # Check if user answer matches the full translation or any synonym part
-        is_correct = user_answer in parts or user_answer == word_entry.translation.strip().lower()
-        
-        # If fast-path check failed, verify with AI (Gemini)
-        if not is_correct:
-            is_correct = await ai_logic.verify_translation(word_entry.word, word_entry.translation, user_answer)
-        
-        # Update word schedule in the database
-        updated_word = await database.update_word_review(word_id, correct=is_correct)
-        
-        if is_correct:
-            interval_days = config.SRS_INTERVALS.get(updated_word.interval_stage, 120) if updated_word else 1
-            stage_num = updated_word.interval_stage if updated_word else 1
-            await message.answer(
-                f"✅ <b>Correct!</b>\n\n"
-                f"Word: <b>{word_entry.word}</b>\n"
-                f"Translation: {word_entry.translation}\n"
-                f"Context: {word_entry.description}\n\n"
-                f"📈 SRS Stage advanced to <b>{stage_num}</b>.\n"
-                f"📅 Next review scheduled in <b>{interval_days}</b> days.",
-                parse_mode="HTML"
-            )
-        else:
-            await message.answer(
-                f"❌ <b>Incorrect.</b>\n\n"
-                f"Word: <b>{word_entry.word}</b>\n"
-                f"Correct Translation: <b>{word_entry.translation}</b>\n"
-                f"Context: {word_entry.description}\n\n"
-                f"📉 SRS Stage reset to <b>0</b>.\n"
-                f"📅 Next review scheduled for tomorrow.",
-                parse_mode="HTML"
-            )
-    finally:
-        await state.clear()
+
+    if choice == "idk":
+        is_correct = False
+        chosen_text = "I do not know"
+    else:
+        try:
+            selected_index = int(choice)
+            is_correct = selected_index == quiz["correct_index"]
+            chosen_text = quiz["options"][selected_index] if 0 <= selected_index < len(quiz["options"]) else ""
+        except ValueError:
+            is_correct = False
+            chosen_text = ""
+
+    tense_name = quiz["tense_name"]
+    rule = await database.get_tense_rule(tense_name)
+
+    explanation_lines = []
+    if quiz.get("explanation"):
+        explanation_lines.append(quiz["explanation"])
+    if rule:
+        explanation_lines.append(
+            f"<b>{html.escape(tense_name)}</b> ({html.escape(rule.structure_formula)}): {html.escape(rule.description)}"
+        )
+    unified_explanation = "\n".join(explanation_lines)
+
+    if is_correct:
+        header = "✅ <b>Correct!</b>"
+    else:
+        header = f"❌ <b>Incorrect.</b> Your choice: {html.escape(chosen_text)}"
+
+    text = (
+        f"{header}\n\n"
+        f"Sentence: {html.escape(quiz['sentence'])}\n"
+        f"Correct answer: <b>{html.escape(quiz['correct_answer'])}</b>\n\n"
+        f"💡 <b>Пояснення</b>:\n{unified_explanation}"
+    )
+
+    await callback.message.edit_text(text, parse_mode="HTML")
+    await callback.answer()
 
 
-# FSM Handler: Tense Quiz
-@router.message(QuizStates.waiting_for_tense_answer)
-async def process_tense_answer(message: Message, state: FSMContext):
-    """Processes user's input for grammar quizzes."""
-    if not message.text:
-        await message.answer("Please reply with a text answer.")
+@router.callback_query(F.data.startswith("story:"))
+async def process_story_callback(callback: CallbackQuery):
+    parts = callback.data.split(":")
+    if len(parts) != 2:
+        await callback.answer("Invalid story data.")
         return
-        
-    data = await state.get_data()
-    tense_name = data.get("tense_name")
-    sentence = data.get("sentence")
-    correct_answer = data.get("correct_answer")
-    
-    if not tense_name or not sentence or not correct_answer:
-        await state.clear()
-        await message.answer("Session expired. Please try again.")
+
+    token = parts[1]
+    story_data = active_quizzes.pop(token, None)
+    if not story_data:
+        await callback.answer("Translation is no longer available.")
         return
-        
-    user_answer = message.text.strip()
-    
-    try:
-        # Simple case-insensitive comparison
-        is_correct = user_answer.lower() == correct_answer.lower()
-        
-        # Fetch static rule information
-        rule = await database.get_tense_rule(tense_name)
-        rule_info = ""
-        if rule:
-            rule_info = (
-                f"\n\n📖 <b>Grammar Formula for {tense_name}</b>:\n"
-                f"• Structure: {rule.structure_formula}\n"
-                f"• Rule: {rule.description}"
-            )
-            
-        if is_correct:
-            await message.answer(
-                f"✅ <b>Correct! Excellent work!</b>{rule_info}",
-                parse_mode="HTML"
-            )
-        else:
-            # User made a mistake. Call AI to generate description explanation
-            explanation_msg = await message.answer(
-                "❌ <b>Incorrect. Let's ask AI for an explanation...</b>",
-                parse_mode="HTML"
-            )
-            explanation = await ai_logic.explain_tense_mistake(
-                tense_name=tense_name,
-                sentence=sentence,
-                correct_answer=correct_answer,
-                user_answer=user_answer
-            )
-            
-            await explanation_msg.edit_text(
-                f"❌ <b>Incorrect.</b>\n\n"
-                f"💡 <b>AI Explanation</b>:\n{explanation}{rule_info}",
-                parse_mode="HTML"
-            )
-    finally:
-        await state.clear()
+
+    words_lines = "\n".join(
+        [
+            f"• <b>{html.escape(item['word'])}</b> — {html.escape(item['translation'])}"
+            for item in story_data["words"]
+        ]
+    )
+
+    text = (
+        f"📖 <b>Daily Micro-Story</b>\n\n"
+        f"{story_data['story']}\n\n"
+        f"🇺🇦 <b>Translation</b>:\n{html.escape(story_data['translation'])}\n\n"
+        f"🔑 <b>Target Words</b>:\n{words_lines}"
+    )
+
+    await callback.message.edit_text(text, parse_mode="HTML")
+    await callback.answer()
+
 
 def get_settings_keyboard() -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(text="Words Per Day", callback_data="set_words_per_day")
+    builder.button(text="New Words Per Day", callback_data="set_new_words_per_day")
     builder.button(text="Tenses Per Day", callback_data="set_tenses_per_day")
-    builder.button(text="Task Type Split %", callback_data="set_split")
+    builder.button(text="Task Type Split", callback_data="set_split")
     builder.button(text="Tense Weights", callback_data="set_weights")
-    builder.button(text="Min Gap (mins)", callback_data="set_min_gap")
+    builder.button(text="Min Gap", callback_data="set_min_gap")
     builder.button(text="Delete Word", callback_data="delete_word")
     builder.button(text="Close Settings", callback_data="close_settings")
     builder.adjust(2)
@@ -328,15 +514,15 @@ def get_settings_keyboard() -> InlineKeyboardMarkup:
 
 @router.message(Command("settings"))
 async def cmd_settings(message: Message):
-    """Displays the current settings and the Inline menu to edit them."""
     settings = await database.get_settings()
     weights = json.loads(settings.tense_weights)
-    
+
     weights_text = "\n".join([f"• {k}: {v * 100:.1f}%".replace(".0%", "%") for k, v in weights.items()])
-    
+
     text = (
         f"⚙️ <b>Bot Settings</b>\n\n"
         f"• <b>Words Per Day:</b> {settings.words_per_day}\n"
+        f"• <b>New Words Per Day:</b> {settings.new_words_per_day}\n"
         f"• <b>Tenses Per Day:</b> {settings.tenses_per_day}\n"
         f"• <b>Task Type Split:</b> {settings.fill_in_blank_percentage}% fill-in, "
         f"{100 - settings.fill_in_blank_percentage}% guess-the-tense\n"
@@ -347,23 +533,52 @@ async def cmd_settings(message: Message):
     await message.answer(text, reply_markup=get_settings_keyboard(), parse_mode="HTML")
 
 
+@router.callback_query(F.data == "cancel_setting")
+async def process_cancel_setting(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    try:
+        await callback.message.delete()
+    except Exception:
+        await callback.message.edit_text("Cancelled.")
+    await callback.answer("Cancelled.")
+
+
 @router.callback_query(F.data == "set_words_per_day")
 async def process_set_words_per_day(callback: CallbackQuery, state: FSMContext):
-    await callback.message.answer("Enter the number of words per day:")
+    await callback.message.answer(
+        "Enter the number of review words per day:",
+        reply_markup=get_cancel_setting_keyboard()
+    )
     await state.set_state(SettingsStates.waiting_for_words_per_day)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "set_new_words_per_day")
+async def process_set_new_words_per_day(callback: CallbackQuery, state: FSMContext):
+    await callback.message.answer(
+        "Enter the number of new words per day:",
+        reply_markup=get_cancel_setting_keyboard()
+    )
+    await state.set_state(SettingsStates.waiting_for_new_words_per_day)
     await callback.answer()
 
 
 @router.callback_query(F.data == "set_tenses_per_day")
 async def process_set_tenses_per_day(callback: CallbackQuery, state: FSMContext):
-    await callback.message.answer("Enter the number of tenses per day:")
+    await callback.message.answer(
+        "Enter the number of tenses per day:",
+        reply_markup=get_cancel_setting_keyboard()
+    )
     await state.set_state(SettingsStates.waiting_for_tenses_per_day)
     await callback.answer()
 
 
 @router.callback_query(F.data == "set_split")
 async def process_set_split(callback: CallbackQuery, state: FSMContext):
-    await callback.message.answer("Enter the fill-in-the-blank percentage:")
+    await callback.message.answer(
+        "Enter the fill-in-the-blank percentage:",
+        reply_markup=get_cancel_setting_keyboard()
+    )
     await state.set_state(SettingsStates.waiting_for_split)
     await callback.answer()
 
@@ -373,6 +588,7 @@ async def process_set_weights(callback: CallbackQuery):
     builder = InlineKeyboardBuilder()
     builder.button(text="Change All", callback_data="weights_change_all")
     builder.button(text="Change Specific Tense", callback_data="weights_change_specific")
+    builder.button(text="Close Settings", callback_data="close_settings")
     builder.adjust(1)
     await callback.message.edit_text("How would you like to update the tense weights?", reply_markup=builder.as_markup())
     await callback.answer()
@@ -383,6 +599,7 @@ async def process_weights_change_specific(callback: CallbackQuery):
     builder = InlineKeyboardBuilder()
     for tense in config.TENSE_WEIGHTS.keys():
         builder.button(text=tense, callback_data=f"set_specific_weight:{tense}")
+    builder.button(text="Close Settings", callback_data="close_settings")
     builder.adjust(2)
     await callback.message.edit_text("Select the tense to update:", reply_markup=builder.as_markup())
     await callback.answer()
@@ -391,7 +608,10 @@ async def process_weights_change_specific(callback: CallbackQuery):
 @router.callback_query(F.data.startswith("set_specific_weight:"))
 async def process_set_specific_weight(callback: CallbackQuery, state: FSMContext):
     tense_name = callback.data.split(":", 1)[1]
-    await callback.message.answer(f"Enter the new percentage for {tense_name}:")
+    await callback.message.answer(
+        f"Enter the new percentage for {tense_name}:",
+        reply_markup=get_cancel_setting_keyboard()
+    )
     await state.set_state(SettingsStates.waiting_for_specific_weight)
     await state.update_data(tense_name=tense_name)
     await callback.answer()
@@ -403,13 +623,19 @@ async def process_weights_change_all(callback: CallbackQuery, state: FSMContext)
     await state.update_data(tenses=tenses, current_index=0, new_weights={})
     await state.set_state(SettingsStates.waiting_for_all_weights_step)
     first_tense = tenses[0]
-    await callback.message.answer(f"Enter the percentage for {first_tense}:")
+    await callback.message.answer(
+        f"Enter the percentage for {first_tense}:",
+        reply_markup=get_cancel_setting_keyboard()
+    )
     await callback.answer()
 
 
 @router.callback_query(F.data == "set_min_gap")
 async def process_set_min_gap(callback: CallbackQuery, state: FSMContext):
-    await callback.message.answer("Enter the minimum gap in minutes:")
+    await callback.message.answer(
+        "Enter the minimum gap in minutes:",
+        reply_markup=get_cancel_setting_keyboard()
+    )
     await state.set_state(SettingsStates.waiting_for_min_gap)
     await callback.answer()
 
@@ -425,14 +651,35 @@ async def process_words_per_day_input(message: Message, state: FSMContext):
     val_text = message.text.strip()
     try:
         val = int(val_text)
-        if val <= 0:
+        if val < 0:
             raise ValueError()
         await database.update_settings(words_per_day=val)
         await message.answer(f"✅ Words per day updated to <b>{val}</b>.", parse_mode="HTML")
         await state.clear()
         await cmd_settings(message)
     except ValueError:
-        await message.answer("⚠️ Invalid value. Please enter a valid number.")
+        await message.answer(
+            "⚠️ Invalid value. Please enter a valid number.",
+            reply_markup=get_cancel_setting_keyboard()
+        )
+
+
+@router.message(SettingsStates.waiting_for_new_words_per_day)
+async def process_new_words_per_day_input(message: Message, state: FSMContext):
+    val_text = message.text.strip()
+    try:
+        val = int(val_text)
+        if val < 0:
+            raise ValueError()
+        await database.update_settings(new_words_per_day=val)
+        await message.answer(f"✅ New words per day updated to <b>{val}</b>.", parse_mode="HTML")
+        await state.clear()
+        await cmd_settings(message)
+    except ValueError:
+        await message.answer(
+            "⚠️ Invalid value. Please enter a valid number.",
+            reply_markup=get_cancel_setting_keyboard()
+        )
 
 
 @router.message(SettingsStates.waiting_for_tenses_per_day)
@@ -440,14 +687,17 @@ async def process_tenses_per_day_input(message: Message, state: FSMContext):
     val_text = message.text.strip()
     try:
         val = int(val_text)
-        if val <= 0:
+        if val < 0:
             raise ValueError()
         await database.update_settings(tenses_per_day=val)
         await message.answer(f"✅ Tenses per day updated to <b>{val}</b>.", parse_mode="HTML")
         await state.clear()
         await cmd_settings(message)
     except ValueError:
-        await message.answer("⚠️ Invalid value. Please enter a valid number.")
+        await message.answer(
+            "⚠️ Invalid value. Please enter a valid number.",
+            reply_markup=get_cancel_setting_keyboard()
+        )
 
 
 @router.message(SettingsStates.waiting_for_split)
@@ -462,7 +712,10 @@ async def process_split_input(message: Message, state: FSMContext):
         await state.clear()
         await cmd_settings(message)
     except ValueError:
-        await message.answer("⚠️ Invalid value. Please enter a valid percentage.")
+        await message.answer(
+            "⚠️ Invalid value. Please enter a valid percentage.",
+            reply_markup=get_cancel_setting_keyboard()
+        )
 
 
 @router.message(SettingsStates.waiting_for_specific_weight)
@@ -470,22 +723,25 @@ async def process_specific_weight_input(message: Message, state: FSMContext):
     val_text = message.text.strip()
     data = await state.get_data()
     tense_name = data.get("tense_name")
-    
+
     try:
         val = int(val_text)
         if val < 0:
             raise ValueError()
-            
+
         settings = await database.get_settings()
         current_weights = json.loads(settings.tense_weights)
         current_weights[tense_name] = val / 100.0
-        
+
         await database.update_settings(tense_weights=current_weights)
         await message.answer(f"✅ Weight for <b>{tense_name}</b> updated to <b>{val}%</b>.", parse_mode="HTML")
         await state.clear()
         await cmd_settings(message)
     except ValueError:
-        await message.answer("⚠️ Invalid value.")
+        await message.answer(
+            "⚠️ Invalid value.",
+            reply_markup=get_cancel_setting_keyboard()
+        )
 
 
 @router.message(SettingsStates.waiting_for_all_weights_step)
@@ -496,26 +752,32 @@ async def process_all_weights_step_input(message: Message, state: FSMContext):
     current_index = data["current_index"]
     new_weights = data["new_weights"]
     current_tense = tenses[current_index]
-    
+
     try:
         val = int(val_text)
         if val < 0:
             raise ValueError()
-            
+
         new_weights[current_tense] = val / 100.0
         current_index += 1
-        
+
         if current_index < len(tenses):
             next_tense = tenses[current_index]
             await state.update_data(current_index=current_index, new_weights=new_weights)
-            await message.answer(f"Enter the percentage for {next_tense}:")
+            await message.answer(
+                f"Enter the percentage for {next_tense}:",
+                reply_markup=get_cancel_setting_keyboard()
+            )
         else:
             await database.update_settings(tense_weights=new_weights)
             await message.answer("✅ All tense weights updated successfully.")
             await state.clear()
             await cmd_settings(message)
     except ValueError:
-        await message.answer("⚠️ Invalid value.")
+        await message.answer(
+            "⚠️ Invalid value.",
+            reply_markup=get_cancel_setting_keyboard()
+        )
 
 
 @router.message(SettingsStates.waiting_for_min_gap)
@@ -530,12 +792,18 @@ async def process_min_gap_input(message: Message, state: FSMContext):
         await state.clear()
         await cmd_settings(message)
     except ValueError:
-        await message.answer("⚠️ Invalid value. Please enter a valid number.")
+        await message.answer(
+            "⚠️ Invalid value. Please enter a valid number.",
+            reply_markup=get_cancel_setting_keyboard()
+        )
 
 
 @router.callback_query(F.data == "delete_word")
 async def process_delete_word_callback(callback: CallbackQuery, state: FSMContext):
-    await callback.message.answer("Type the exact word you want to delete:")
+    await callback.message.answer(
+        "Type the exact word you want to delete:",
+        reply_markup=get_cancel_setting_keyboard()
+    )
     await state.set_state(SettingsStates.waiting_for_word_delete)
     await callback.answer()
 
@@ -545,57 +813,57 @@ async def process_word_delete_input(message: Message, state: FSMContext):
     word_text = message.text.strip()
     success = await database.delete_word(word_text)
     if success:
-        await message.answer(f"✅ Word <b>{word_text}</b> deleted successfully.", parse_mode="HTML")
+        await message.answer(f"✅ Word <b>{html.escape(word_text)}</b> deleted successfully.", parse_mode="HTML")
     else:
-        await message.answer(f"❌ Word <b>{word_text}</b> not found in database.", parse_mode="HTML")
+        await message.answer(f"❌ Word <b>{html.escape(word_text)}</b> not found in database.", parse_mode="HTML")
     await state.clear()
     await cmd_settings(message)
 
 
-# Default Message Handler: Add new word when idle (acting as catch-all at bottom)
 @router.message(F.text)
 async def process_new_word(message: Message, state: FSMContext):
-    """Treats incoming text as a request to add a new vocabulary word when user is idle."""
     word_text = message.text.strip()
-    
-    # Basic protection against command inputs that didn't match previous handlers
+
     if word_text.startswith("/"):
         await message.answer("⚠️ Unknown command. Type /help to see available commands.")
         return
-        
-    # Check if the word is already in the database
+
     existing_word = await database.get_word_by_word(word_text)
     if existing_word:
         await message.answer(
-            f"⚠️ <b>'{word_text}' is already in your database!</b>\n\n"
-            f"• Translation: {existing_word.translation}\n"
-            f"• Context: {existing_word.description}\n"
+            f"⚠️ <b>'{html.escape(word_text)}' is already in your database!</b>\n\n"
+            f"• Status: <b>{existing_word.status}</b>\n"
+            f"• Translation: {html.escape(existing_word.translation)}\n"
+            f"• Context: {html.escape(existing_word.description)}\n"
             f"• Current SRS Stage: {existing_word.interval_stage}\n"
             f"• Next review: {existing_word.next_review_datetime.strftime('%Y-%m-%d %H:%M')}",
             parse_mode="HTML"
         )
         return
-        
+
     processing_msg = await message.answer(
-        f"🔍 <b>AI is translating and creating context for '{word_text}'...</b>",
+        f"🔍 <b>AI is translating and creating context for '{html.escape(word_text)}'...</b>",
         parse_mode="HTML"
     )
-    
-    # Query AI for translation and context description
-    details = await ai_logic.generate_word_details(word_text)
-    
-    # Save the word to the database
+
+    try:
+        details = await ai_logic.generate_word_details(word_text)
+    except Exception as e:
+        await processing_msg.edit_text(f"⚠️ Failed to translate word: {e}")
+        return
+
     await database.add_word(
         word=word_text,
         translation=details["translation"],
-        description=details["description"]
+        description=details["description"],
+        status="learning"
     )
-    
+
     await processing_msg.edit_text(
-        f"🆕 <b>Word Added successfully!</b>\n\n"
-        f"• Word: <b>{word_text.upper()}</b>\n"
-        f"• Translation: <b>{details['translation']}</b>\n"
-        f"• Context: {details['description']}\n\n"
+        f"🆕 <b>Word Added to Learning Stream!</b>\n\n"
+        f"• Word: <b>{html.escape(word_text.upper())}</b>\n"
+        f"• Translation: <b>{html.escape(details['translation'])}</b>\n"
+        f"• Context: {html.escape(details['description'])}\n\n"
         f"📅 Scheduled for your first review tomorrow.",
         parse_mode="HTML"
     )

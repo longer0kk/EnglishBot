@@ -40,7 +40,17 @@ async def refill_new_words():
 
     needed = max(5, (settings.new_words_per_day + 5) - current_new_count)
     existing_words = await database.get_all_existing_words_list()
-    generated = await ai_logic.generate_new_b1_words(existing_words, count=needed)
+    print(f"Refilling new words pool (current={current_new_count}, requesting={needed})...")
+    try:
+        generated = await ai_logic.generate_new_b1_words(existing_words, count=needed)
+    except Exception as e:
+        print(f"Failed to generate new B1-B2 words: {e}")
+        return
+
+    if not generated:
+        print("Warning: Gemini returned no new B1-B2 words during refill.")
+        return
+
     added_count = 0
     for item in generated:
         await database.add_word(
@@ -50,8 +60,7 @@ async def refill_new_words():
             status="new"
         )
         added_count += 1
-    if added_count > 0:
-        print(f"✨ Auto-refilled {added_count} new B1-B2 words into database.")
+    print(f"✨ Auto-refilled {added_count} new B1-B2 words into database.")
 
 
 async def generate_daily_schedule():
@@ -73,9 +82,10 @@ async def generate_daily_schedule():
 
     selected_tenses = []
     if tenses_per_day > 0 and tense_weights_dict:
-        tenses_pool = list(tense_weights_dict.keys())
-        tense_weights = list(tense_weights_dict.values())
-        if sum(tense_weights) > 0:
+        active_tenses = [(k, float(v)) for k, v in tense_weights_dict.items() if float(v) > 0]
+        if active_tenses:
+            tenses_pool = [k for k, _ in active_tenses]
+            tense_weights = [v for _, v in active_tenses]
             selected_tenses = random.choices(
                 tenses_pool,
                 weights=tense_weights,
@@ -90,6 +100,11 @@ async def generate_daily_schedule():
     for tense_name in selected_tenses:
         tasks_pool.append({"task_type": "tense", "item_id": tense_name})
 
+    print(
+        f"Prepared daily tasks pool: {len(due_words)} due words, "
+        f"{len(new_words)} new words, {len(selected_tenses)} tenses."
+    )
+
     n_tasks = len(tasks_pool)
     if n_tasks == 0:
         print("No tasks to schedule for today.")
@@ -98,8 +113,8 @@ async def generate_daily_schedule():
     random.shuffle(tasks_pool)
 
     now = datetime.datetime.now(ZoneInfo("Europe/Kyiv"))
-    start_dt = now.replace(hour=config.ACTIVE_HOURS[0], minute=0, second=0, microsecond=0)
-    end_dt = now.replace(hour=config.ACTIVE_HOURS[1], minute=0, second=0, microsecond=0)
+    start_dt = now.replace(hour=settings.active_start_hour, minute=0, second=0, microsecond=0)
+    end_dt = now.replace(hour=settings.active_end_hour, minute=0, second=0, microsecond=0)
 
     if now > start_dt:
         start_dt = now + datetime.timedelta(minutes=5)
@@ -213,6 +228,16 @@ async def scheduler_loop(bot: Bot, dp=None):
     print("Scheduler loop started...")
 
     asyncio.create_task(queue_worker(bot))
+
+    try:
+        startup_now = datetime.datetime.now(ZoneInfo("Europe/Kyiv"))
+        startup_date = startup_now.date()
+        if startup_now.time() >= datetime.time(8, 55) and last_schedule_date != startup_date and not daily_tasks:
+            print("Bot started after 08:55 with empty schedule. Generating today's schedule immediately...")
+            await generate_daily_schedule()
+            last_schedule_date = startup_date
+    except Exception as e:
+        print(f"Error generating startup schedule: {e}")
 
     while True:
         try:

@@ -14,6 +14,7 @@ class SettingsStates(StatesGroup):
     waiting_for_all_weights_step = State()
     waiting_for_word_delete = State()
     waiting_for_min_gap = State()
+    waiting_for_active_hours = State()
 
 
 ENGLISH_BOT_TOKEN = os.getenv("ENGLISH_BOT_TOKEN", "ENGLISH_BOT_TOKEN")

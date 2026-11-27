@@ -122,12 +122,13 @@ async def send_tense_quiz(bot: Bot, chat_id: int, tense_name: str, task_type: st
     task_details = await ai_logic.generate_tense_task(tense_name, task_type)
     options = task_details["options"]
     correct_index = task_details["correct_index"]
+    clean_sentence = re.sub(r"<[^>]+>", "", task_details["sentence"]).replace("**", "").strip()
 
     token = _store_quiz({
         "type": "tense",
         "tense_name": tense_name,
         "task_type": task_details["task_type"],
-        "sentence": task_details["sentence"],
+        "sentence": clean_sentence,
         "options": options,
         "correct_index": correct_index,
         "correct_answer": task_details["correct_answer"],
@@ -138,13 +139,13 @@ async def send_tense_quiz(bot: Bot, chat_id: int, tense_name: str, task_type: st
     if task_details["task_type"] == "fill_in_the_blank":
         text = (
             f"📝 <b>Grammar Practice: Fill in the Blank</b>\n\n"
-            f"Sentence:\n👉 {html.escape(task_details['sentence'])}\n\n"
+            f"Sentence:\n👉 {html.escape(clean_sentence)}\n\n"
             f"Choose the correct verb form:"
         )
     else:
         text = (
             f"🔍 <b>Grammar Practice: Guess the Tense</b>\n\n"
-            f"Sentence:\n👉 \"{html.escape(task_details['sentence'])}\"\n\n"
+            f"Sentence:\n👉 \"{html.escape(clean_sentence)}\"\n\n"
             f"Choose the correct tense:"
         )
 
@@ -296,8 +297,13 @@ async def cmd_practice_tense(message: Message):
     tense_weights_dict = json.loads(settings.tense_weights)
     fill_in_blank_percentage = settings.fill_in_blank_percentage
 
-    tenses_pool = list(tense_weights_dict.keys())
-    tense_weights = list(tense_weights_dict.values())
+    active_tenses = [(k, float(v)) for k, v in tense_weights_dict.items() if float(v) > 0]
+    if not active_tenses:
+        await message.answer("⚠️ All tense weights are set to 0. Update tense weights in /settings first.")
+        return
+
+    tenses_pool = [k for k, _ in active_tenses]
+    tense_weights = [v for _, v in active_tenses]
     tense_name = random.choices(tenses_pool, weights=tense_weights, k=1)[0]
     task_type = "fill_in_the_blank" if random.randint(1, 100) <= fill_in_blank_percentage else "guess_the_tense"
 
@@ -506,6 +512,7 @@ def get_settings_keyboard() -> InlineKeyboardMarkup:
     builder.button(text="Task Type Split", callback_data="set_split")
     builder.button(text="Tense Weights", callback_data="set_weights")
     builder.button(text="Min Gap", callback_data="set_min_gap")
+    builder.button(text="Active Hours", callback_data="set_active_hours")
     builder.button(text="Delete Word", callback_data="delete_word")
     builder.button(text="Close Settings", callback_data="close_settings")
     builder.adjust(2)
@@ -526,7 +533,8 @@ async def cmd_settings(message: Message):
         f"• <b>Tenses Per Day:</b> {settings.tenses_per_day}\n"
         f"• <b>Task Type Split:</b> {settings.fill_in_blank_percentage}% fill-in, "
         f"{100 - settings.fill_in_blank_percentage}% guess-the-tense\n"
-        f"• <b>Min Gap:</b> {settings.min_gap_minutes} mins\n\n"
+        f"• <b>Min Gap:</b> {settings.min_gap_minutes} mins\n"
+        f"• <b>Active Hours:</b> {settings.active_start_hour:02d}:00 - {settings.active_end_hour:02d}:00\n\n"
         f"📊 <b>Tense Weights:</b>\n{weights_text}\n\n"
         f"Select a setting to modify:"
     )
@@ -637,6 +645,16 @@ async def process_set_min_gap(callback: CallbackQuery, state: FSMContext):
         reply_markup=get_cancel_setting_keyboard()
     )
     await state.set_state(SettingsStates.waiting_for_min_gap)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "set_active_hours")
+async def process_set_active_hours(callback: CallbackQuery, state: FSMContext):
+    await callback.message.answer(
+        "Enter start and end hours separated by a space or dash (e.g., 10 22 or 10-22):",
+        reply_markup=get_cancel_setting_keyboard()
+    )
+    await state.set_state(SettingsStates.waiting_for_active_hours)
     await callback.answer()
 
 
@@ -794,6 +812,34 @@ async def process_min_gap_input(message: Message, state: FSMContext):
     except ValueError:
         await message.answer(
             "⚠️ Invalid value. Please enter a valid number.",
+            reply_markup=get_cancel_setting_keyboard()
+        )
+
+
+@router.message(SettingsStates.waiting_for_active_hours)
+async def process_active_hours_input(message: Message, state: FSMContext):
+    val_text = message.text.strip()
+    try:
+        parts = [p for p in re.split(r"[\s\-]+", val_text) if p]
+        if len(parts) != 2:
+            raise ValueError()
+        start_hour = int(parts[0])
+        end_hour = int(parts[1])
+        if not (0 <= start_hour < end_hour <= 23):
+            raise ValueError()
+        await database.update_settings(
+            active_start_hour=start_hour,
+            active_end_hour=end_hour
+        )
+        await message.answer(
+            f"✅ Active hours updated to <b>{start_hour:02d}:00 - {end_hour:02d}:00</b>.",
+            parse_mode="HTML"
+        )
+        await state.clear()
+        await cmd_settings(message)
+    except ValueError:
+        await message.answer(
+            "⚠️ Invalid range. Enter two hours from 0 to 23 with start earlier than end (e.g., 10 22 or 10-22).",
             reply_markup=get_cancel_setting_keyboard()
         )
 

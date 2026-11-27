@@ -44,6 +44,8 @@ class BotSettings(Base):
     fill_in_blank_percentage: Mapped[int] = mapped_column(Integer, default=80)
     tense_weights: Mapped[str] = mapped_column(String)
     min_gap_minutes: Mapped[int] = mapped_column(Integer, default=config.MIN_GAP_MINUTES)
+    active_start_hour: Mapped[int] = mapped_column(Integer, default=config.ACTIVE_HOURS[0])
+    active_end_hour: Mapped[int] = mapped_column(Integer, default=config.ACTIVE_HOURS[1])
 
 
 async def init_db():
@@ -310,7 +312,9 @@ async def get_settings() -> BotSettings:
                 tenses_per_day=config.TENSES_PER_DAY,
                 fill_in_blank_percentage=80,
                 tense_weights=json.dumps(config.TENSE_WEIGHTS),
-                min_gap_minutes=config.MIN_GAP_MINUTES
+                min_gap_minutes=config.MIN_GAP_MINUTES,
+                active_start_hour=config.ACTIVE_HOURS[0],
+                active_end_hour=config.ACTIVE_HOURS[1]
             )
             session.add(settings)
             await session.commit()
@@ -324,7 +328,9 @@ async def update_settings(
     tenses_per_day: int = None,
     fill_in_blank_percentage: int = None,
     tense_weights: dict = None,
-    min_gap_minutes: int = None
+    min_gap_minutes: int = None,
+    active_start_hour: int = None,
+    active_end_hour: int = None
 ):
     async with async_session() as session:
         result = await session.execute(select(BotSettings).where(BotSettings.id == 1))
@@ -337,7 +343,9 @@ async def update_settings(
                 tenses_per_day=tenses_per_day if tenses_per_day is not None else config.TENSES_PER_DAY,
                 fill_in_blank_percentage=fill_in_blank_percentage if fill_in_blank_percentage is not None else 80,
                 tense_weights=json.dumps(tense_weights) if tense_weights is not None else json.dumps(config.TENSE_WEIGHTS),
-                min_gap_minutes=min_gap_minutes if min_gap_minutes is not None else config.MIN_GAP_MINUTES
+                min_gap_minutes=min_gap_minutes if min_gap_minutes is not None else config.MIN_GAP_MINUTES,
+                active_start_hour=active_start_hour if active_start_hour is not None else config.ACTIVE_HOURS[0],
+                active_end_hour=active_end_hour if active_end_hour is not None else config.ACTIVE_HOURS[1]
             )
             session.add(settings)
         else:
@@ -353,6 +361,10 @@ async def update_settings(
                 settings.tense_weights = json.dumps(tense_weights)
             if min_gap_minutes is not None:
                 settings.min_gap_minutes = min_gap_minutes
+            if active_start_hour is not None:
+                settings.active_start_hour = active_start_hour
+            if active_end_hour is not None:
+                settings.active_end_hour = active_end_hour
         await session.commit()
 
 

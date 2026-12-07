@@ -230,6 +230,7 @@ async def scheduler_loop(bot: Bot, dp=None):
     asyncio.create_task(queue_worker(bot))
 
     try:
+        await refill_new_words()
         startup_now = datetime.datetime.now(ZoneInfo("Europe/Kyiv"))
         startup_date = startup_now.date()
         if startup_now.time() >= datetime.time(8, 55) and last_schedule_date != startup_date and not daily_tasks:
@@ -237,7 +238,7 @@ async def scheduler_loop(bot: Bot, dp=None):
             await generate_daily_schedule()
             last_schedule_date = startup_date
     except Exception as e:
-        print(f"Error generating startup schedule: {e}")
+        print(f"Error during startup refill/schedule: {e}")
 
     while True:
         try:

@@ -1,5 +1,6 @@
 import datetime
 import json
+from zoneinfo import ZoneInfo
 from sqlalchemy import String, Integer, DateTime, select, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
@@ -133,7 +134,7 @@ async def add_word(word: str, translation: str, description: str, status: str = 
         if existing_word:
             return existing_word
 
-        now = datetime.datetime.now()
+        now = datetime.datetime.now(ZoneInfo("Europe/Kyiv")).replace(tzinfo=None)
         if status == "new":
             next_review = now
         else:
@@ -195,7 +196,7 @@ async def activate_new_word(word_id: int, learn: bool) -> Word | None:
         if learn:
             word_entry.status = "learning"
             word_entry.interval_stage = 0
-            word_entry.next_review_datetime = datetime.datetime.now() + datetime.timedelta(hours=6)
+            word_entry.next_review_datetime = datetime.datetime.now(ZoneInfo("Europe/Kyiv")).replace(tzinfo=None) + datetime.timedelta(hours=6)
         else:
             word_entry.status = "ignored"
 
@@ -206,7 +207,7 @@ async def activate_new_word(word_id: int, learn: bool) -> Word | None:
 
 async def get_due_words(limit: int) -> list[Word]:
     async with async_session() as session:
-        now = datetime.datetime.now()
+        now = datetime.datetime.now(ZoneInfo("Europe/Kyiv")).replace(tzinfo=None)
         result = await session.execute(
             select(Word)
             .where(Word.status == "learning", Word.next_review_datetime <= now)
@@ -223,7 +224,7 @@ async def update_word_review(word_id: int, correct: bool) -> Word | None:
         if not word_entry:
             return None
 
-        now = datetime.datetime.now()
+        now = datetime.datetime.now(ZoneInfo("Europe/Kyiv")).replace(tzinfo=None)
         if correct:
             word_entry.interval_stage += 1
             if word_entry.interval_stage > max(config.SRS_INTERVALS.keys()):
@@ -268,7 +269,7 @@ async def get_db_stats() -> dict:
         words = result.scalars().all()
         total_words = len(words)
 
-        now = datetime.datetime.now()
+        now = datetime.datetime.now(ZoneInfo("Europe/Kyiv")).replace(tzinfo=None)
         new_words = 0
         learning_words = 0
         mastered_words = 0

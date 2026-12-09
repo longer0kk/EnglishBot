@@ -47,8 +47,11 @@ async def generate_word_details(word: str) -> dict:
 
     try:
         model = genai.GenerativeModel(config.GEMINI_MODEL)
-        response = await model.generate_content_async(prompt)
-        data = json.loads(_clean_json_text(response.text))
+        response = await model.generate_content_async(
+            prompt,
+            generation_config={"response_mime_type": "application/json"}
+        )
+        data = json.loads(_clean_json_text(response.text), strict=False)
         return {
             "translation": str(data.get("translation", "")).strip(),
             "description": str(data.get("description", "")).strip()
@@ -78,8 +81,11 @@ async def generate_new_b1_words(existing_words: list[str], count: int = 5) -> li
 
     try:
         model = genai.GenerativeModel(config.GEMINI_MODEL)
-        response = await model.generate_content_async(prompt)
-        data = json.loads(_clean_json_text(response.text))
+        response = await model.generate_content_async(
+            prompt,
+            generation_config={"response_mime_type": "application/json"}
+        )
+        data = json.loads(_clean_json_text(response.text), strict=False)
         if not isinstance(data, list):
             return []
         result = []
@@ -114,8 +120,11 @@ async def generate_word_quiz_options(word: str, correct_translation: str) -> dic
 
     try:
         model = genai.GenerativeModel(config.GEMINI_MODEL)
-        response = await model.generate_content_async(prompt)
-        data = json.loads(_clean_json_text(response.text))
+        response = await model.generate_content_async(
+            prompt,
+            generation_config={"response_mime_type": "application/json"}
+        )
+        data = json.loads(_clean_json_text(response.text), strict=False)
         distractors = data.get("distractors", [])
         if not isinstance(distractors, list):
             distractors = []
@@ -182,8 +191,11 @@ async def generate_tense_task(tense_name: str, task_type: str) -> dict:
 
     try:
         model = genai.GenerativeModel(config.GEMINI_MODEL)
-        response = await model.generate_content_async(prompt)
-        data = json.loads(_clean_json_text(response.text))
+        response = await model.generate_content_async(
+            prompt,
+            generation_config={"response_mime_type": "application/json"}
+        )
+        data = json.loads(_clean_json_text(response.text), strict=False)
 
         sentence = str(data.get("sentence", "")).strip()
         correct_answer = str(data.get("correct_answer", "")).strip()
@@ -232,8 +244,11 @@ async def generate_daily_story(words: list) -> dict:
 
     try:
         model = genai.GenerativeModel(config.GEMINI_MODEL)
-        response = await model.generate_content_async(prompt)
-        data = json.loads(_clean_json_text(response.text))
+        response = await model.generate_content_async(
+            prompt,
+            generation_config={"response_mime_type": "application/json"}
+        )
+        data = json.loads(_clean_json_text(response.text), strict=False)
         return {
             "story": str(data.get("story", "")).strip(),
             "translation": str(data.get("translation", "")).strip()
@@ -284,8 +299,11 @@ async def generate_tense_usage_quiz(
 
     try:
         model = genai.GenerativeModel(config.GEMINI_MODEL)
-        response = await model.generate_content_async(prompt)
-        data = json.loads(_clean_json_text(response.text))
+        response = await model.generate_content_async(
+            prompt,
+            generation_config={"response_mime_type": "application/json"}
+        )
+        data = json.loads(_clean_json_text(response.text), strict=False)
 
         question = str(data.get("question", "")).strip()
         correct_answer = str(data.get("correct_answer", "")).strip()

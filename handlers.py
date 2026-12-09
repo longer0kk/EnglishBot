@@ -158,6 +158,64 @@ async def send_tense_quiz(bot: Bot, chat_id: int, tense_name: str, task_type: st
     return True
 
 
+async def send_tense_usage_quiz(bot: Bot, chat_id: int, tense_name: str, mode: str) -> bool:
+    all_rules = await database.get_all_tense_rules()
+    target_rule = next((r for r in all_rules if r.tense_name == tense_name), None)
+    if not target_rule:
+        return False
+
+    rules_dicts = [
+        {
+            "tense_name": r.tense_name,
+            "description": r.description,
+            "structure_formula": r.structure_formula
+        }
+        for r in all_rules
+    ]
+    quiz_data = await ai_logic.generate_tense_usage_quiz(
+        tense_name=tense_name,
+        tense_description=target_rule.description,
+        all_rules=rules_dicts,
+        mode=mode
+    )
+    options = quiz_data["options"]
+    correct_index = quiz_data["correct_index"]
+    clean_question = re.sub(r"<[^>]+>", "", quiz_data["question"]).replace("**", "").strip()
+
+    token = _store_quiz({
+        "type": "tense_usage",
+        "mode": quiz_data["mode"],
+        "tense_name": tense_name,
+        "question": clean_question,
+        "options": options,
+        "correct_index": correct_index,
+        "correct_answer": quiz_data["correct_answer"],
+        "explanation": quiz_data["explanation"]
+    })
+
+    keyboard = _build_quiz_keyboard("tuans", token, options)
+    if quiz_data["mode"] == "name_to_desc":
+        text = (
+            f"📘 <b>Tense Usage Quiz: When to Use</b>\n\n"
+            f"👉 <b>{html.escape(tense_name)}</b>\n"
+            f"{html.escape(clean_question)}"
+        )
+    else:
+        text = (
+            f"📘 <b>Tense Usage Quiz: Identify the Tense</b>\n\n"
+            f"👉 {html.escape(clean_question)}\n\n"
+            f"Which tense matches this usage?"
+        )
+
+    await bot.send_message(
+        chat_id=chat_id,
+        text=text,
+        reply_markup=keyboard,
+        parse_mode="HTML"
+    )
+    return True
+
+
 async def send_daily_story(bot: Bot, chat_id: int) -> bool:
     words = await database.get_learning_words_sample(limit=4)
     if not words:
@@ -204,6 +262,7 @@ async def cmd_start(message: Message):
         "• /stats - Check your learning progress\n"
         "• /practiceword - Review a due word immediately\n"
         "• /practicetense - Practice a tense task immediately\n"
+        "• /practicetenseusage - Practice a tense usage quiz immediately\n"
         "• /story - Generate a micro-story now\n"
         "• /settings - Configure daily limits and weights\n"
         "• /trigger - Manually generate today's learning schedule",
@@ -223,6 +282,7 @@ async def cmd_help(message: Message):
         "• /stats - Check your learning progress\n"
         "• /practiceword - Review a due word immediately\n"
         "• /practicetense - Practice a tense task immediately\n"
+        "• /practicetenseusage - Practice a tense usage quiz immediately\n"
         "• /story - Generate a micro-story now\n"
         "• /settings - Configure daily limits and weights\n"
         "• /trigger - Manually generate today's learning schedule",
@@ -311,6 +371,26 @@ async def cmd_practice_tense(message: Message):
         await send_tense_quiz(message.bot, message.chat.id, tense_name, task_type)
     except Exception as e:
         await message.answer(f"⚠️ Error generating grammar task: {e}")
+
+
+@router.message(Command("practicetenseusage"))
+async def cmd_practice_tense_usage(message: Message):
+    settings = await database.get_settings()
+    tense_weights_dict = json.loads(settings.tense_weights)
+    active_tense_names = [k for k, v in tense_weights_dict.items() if float(v) > 0]
+    if not active_tense_names:
+        await message.answer("⚠️ All tense weights are set to 0. Update tense weights in /settings first.")
+        return
+
+    tense_name = random.choice(active_tense_names)
+    mode = "name_to_desc" if random.randint(1, 100) <= settings.tense_usage_name_to_desc_pct else "desc_to_name"
+
+    try:
+        sent = await send_tense_usage_quiz(message.bot, message.chat.id, tense_name, mode)
+        if not sent:
+            await message.answer(f"⚠️ No tense rule found for {tense_name}.")
+    except Exception as e:
+        await message.answer(f"⚠️ Error generating tense usage quiz: {e}")
 
 
 @router.message(Command("story"))
@@ -473,6 +553,60 @@ async def process_tense_quiz_callback(callback: CallbackQuery):
     await callback.answer()
 
 
+@router.callback_query(F.data.startswith("tuans:"))
+async def process_tense_usage_quiz_callback(callback: CallbackQuery):
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        await callback.answer("Invalid quiz data.")
+        return
+
+    token = parts[1]
+    choice = parts[2]
+    quiz = active_quizzes.pop(token, None)
+    if not quiz:
+        await callback.answer("This quiz was already answered or expired.")
+        return
+
+    if choice == "idk":
+        is_correct = False
+        chosen_text = "I do not know"
+    else:
+        try:
+            selected_index = int(choice)
+            is_correct = selected_index == quiz["correct_index"]
+            chosen_text = quiz["options"][selected_index] if 0 <= selected_index < len(quiz["options"]) else ""
+        except ValueError:
+            is_correct = False
+            chosen_text = ""
+
+    tense_name = quiz["tense_name"]
+    rule = await database.get_tense_rule(tense_name)
+
+    explanation_lines = []
+    if quiz.get("explanation"):
+        explanation_lines.append(quiz["explanation"])
+    if rule:
+        explanation_lines.append(
+            f"<b>{html.escape(tense_name)}</b> ({html.escape(rule.structure_formula)}): {html.escape(rule.description)}"
+        )
+    unified_explanation = "\n".join(explanation_lines)
+
+    if is_correct:
+        header = "✅ <b>Correct!</b>"
+    else:
+        header = f"❌ <b>Incorrect.</b> Your choice: {html.escape(chosen_text)}"
+
+    text = (
+        f"{header}\n\n"
+        f"Question: {html.escape(quiz['question'])}\n"
+        f"Correct answer: <b>{html.escape(quiz['correct_answer'])}</b>\n\n"
+        f"💡 <b>Пояснення</b>:\n{unified_explanation}"
+    )
+
+    await callback.message.edit_text(text, parse_mode="HTML")
+    await callback.answer()
+
+
 @router.callback_query(F.data.startswith("story:"))
 async def process_story_callback(callback: CallbackQuery):
     parts = callback.data.split(":")
@@ -504,7 +638,7 @@ async def process_story_callback(callback: CallbackQuery):
     await callback.answer()
 
 
-def get_settings_keyboard() -> InlineKeyboardMarkup:
+def get_settings_keyboard(tense_usage_enabled: bool = False) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(text="Words Per Day", callback_data="set_words_per_day")
     builder.button(text="New Words Per Day", callback_data="set_new_words_per_day")
@@ -513,20 +647,24 @@ def get_settings_keyboard() -> InlineKeyboardMarkup:
     builder.button(text="Tense Weights", callback_data="set_weights")
     builder.button(text="Min Gap", callback_data="set_min_gap")
     builder.button(text="Active Hours", callback_data="set_active_hours")
+    builder.button(
+        text=f"Tense Usage: {'ON' if tense_usage_enabled else 'OFF'}",
+        callback_data="toggle_tense_usage"
+    )
+    builder.button(text="Usage Questions/Day", callback_data="set_tense_usage_per_day")
+    builder.button(text="Usage Question Split", callback_data="set_tense_usage_split")
     builder.button(text="Delete Word", callback_data="delete_word")
     builder.button(text="Close Settings", callback_data="close_settings")
     builder.adjust(2)
     return builder.as_markup()
 
 
-@router.message(Command("settings"))
-async def cmd_settings(message: Message):
-    settings = await database.get_settings()
+def _format_settings_text(settings) -> str:
     weights = json.loads(settings.tense_weights)
-
     weights_text = "\n".join([f"• {k}: {v * 100:.1f}%".replace(".0%", "%") for k, v in weights.items()])
+    usage_status = "ON" if settings.tense_usage_enabled else "OFF"
 
-    text = (
+    return (
         f"⚙️ <b>Bot Settings</b>\n\n"
         f"• <b>Words Per Day:</b> {settings.words_per_day}\n"
         f"• <b>New Words Per Day:</b> {settings.new_words_per_day}\n"
@@ -534,11 +672,24 @@ async def cmd_settings(message: Message):
         f"• <b>Task Type Split:</b> {settings.fill_in_blank_percentage}% fill-in, "
         f"{100 - settings.fill_in_blank_percentage}% guess-the-tense\n"
         f"• <b>Min Gap:</b> {settings.min_gap_minutes} mins\n"
-        f"• <b>Active Hours:</b> {settings.active_start_hour:02d}:00 - {settings.active_end_hour:02d}:00\n\n"
+        f"• <b>Active Hours:</b> {settings.active_start_hour:02d}:00 - {settings.active_end_hour:02d}:00\n"
+        f"• <b>Tense Usage Quiz:</b> {usage_status}\n"
+        f"• <b>Usage Questions/Day:</b> {settings.tense_usage_per_day}\n"
+        f"• <b>Usage Question Split:</b> {settings.tense_usage_name_to_desc_pct}% Tense -> Usage, "
+        f"{100 - settings.tense_usage_name_to_desc_pct}% Usage -> Tense\n\n"
         f"📊 <b>Tense Weights:</b>\n{weights_text}\n\n"
         f"Select a setting to modify:"
     )
-    await message.answer(text, reply_markup=get_settings_keyboard(), parse_mode="HTML")
+
+
+@router.message(Command("settings"))
+async def cmd_settings(message: Message):
+    settings = await database.get_settings()
+    await message.answer(
+        _format_settings_text(settings),
+        reply_markup=get_settings_keyboard(bool(settings.tense_usage_enabled)),
+        parse_mode="HTML"
+    )
 
 
 @router.callback_query(F.data == "cancel_setting")
@@ -655,6 +806,40 @@ async def process_set_active_hours(callback: CallbackQuery, state: FSMContext):
         reply_markup=get_cancel_setting_keyboard()
     )
     await state.set_state(SettingsStates.waiting_for_active_hours)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "toggle_tense_usage")
+async def process_toggle_tense_usage(callback: CallbackQuery):
+    settings = await database.get_settings()
+    new_val = 0 if settings.tense_usage_enabled else 1
+    await database.update_settings(tense_usage_enabled=new_val)
+    updated = await database.get_settings()
+    await callback.message.edit_text(
+        _format_settings_text(updated),
+        reply_markup=get_settings_keyboard(bool(updated.tense_usage_enabled)),
+        parse_mode="HTML"
+    )
+    await callback.answer(f"Tense Usage Quiz {'enabled' if new_val else 'disabled'}.")
+
+
+@router.callback_query(F.data == "set_tense_usage_per_day")
+async def process_set_tense_usage_per_day(callback: CallbackQuery, state: FSMContext):
+    await callback.message.answer(
+        "Enter the number of tense usage questions per day:",
+        reply_markup=get_cancel_setting_keyboard()
+    )
+    await state.set_state(SettingsStates.waiting_for_tense_usage_per_day)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "set_tense_usage_split")
+async def process_set_tense_usage_split(callback: CallbackQuery, state: FSMContext):
+    await callback.message.answer(
+        "Enter the percentage for Tense -> Usage questions (0-100):",
+        reply_markup=get_cancel_setting_keyboard()
+    )
+    await state.set_state(SettingsStates.waiting_for_tense_usage_split)
     await callback.answer()
 
 
@@ -840,6 +1025,45 @@ async def process_active_hours_input(message: Message, state: FSMContext):
     except ValueError:
         await message.answer(
             "⚠️ Invalid range. Enter two hours from 0 to 23 with start earlier than end (e.g., 10 22 or 10-22).",
+            reply_markup=get_cancel_setting_keyboard()
+        )
+
+
+@router.message(SettingsStates.waiting_for_tense_usage_per_day)
+async def process_tense_usage_per_day_input(message: Message, state: FSMContext):
+    val_text = message.text.strip()
+    try:
+        val = int(val_text)
+        if val < 0:
+            raise ValueError()
+        await database.update_settings(tense_usage_per_day=val)
+        await message.answer(f"✅ Usage questions per day updated to <b>{val}</b>.", parse_mode="HTML")
+        await state.clear()
+        await cmd_settings(message)
+    except ValueError:
+        await message.answer(
+            "⚠️ Invalid value. Please enter a valid number.",
+            reply_markup=get_cancel_setting_keyboard()
+        )
+
+
+@router.message(SettingsStates.waiting_for_tense_usage_split)
+async def process_tense_usage_split_input(message: Message, state: FSMContext):
+    val_text = message.text.strip()
+    try:
+        val = int(val_text)
+        if val < 0 or val > 100:
+            raise ValueError()
+        await database.update_settings(tense_usage_name_to_desc_pct=val)
+        await message.answer(
+            f"✅ Usage question split updated to <b>{val}%</b> Tense -> Usage.",
+            parse_mode="HTML"
+        )
+        await state.clear()
+        await cmd_settings(message)
+    except ValueError:
+        await message.answer(
+            "⚠️ Invalid value. Please enter a valid percentage (0-100).",
             reply_markup=get_cancel_setting_keyboard()
         )
 

@@ -15,6 +15,8 @@ class SettingsStates(StatesGroup):
     waiting_for_word_delete = State()
     waiting_for_min_gap = State()
     waiting_for_active_hours = State()
+    waiting_for_tense_usage_per_day = State()
+    waiting_for_tense_usage_split = State()
 
 
 ENGLISH_BOT_TOKEN = os.getenv("ENGLISH_BOT_TOKEN", "ENGLISH_BOT_TOKEN")
@@ -32,6 +34,12 @@ WORDS_PER_DAY = 10
 NEW_WORDS_PER_DAY = 3
 
 TENSES_PER_DAY = 5
+
+TENSE_USAGE_ENABLED = False
+
+TENSE_USAGE_PER_DAY = 3
+
+TENSE_USAGE_NAME_TO_DESC_PCT = 50
 
 MIN_GAP_MINUTES = 20
 

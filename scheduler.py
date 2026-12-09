@@ -33,23 +33,26 @@ async def clear_task_queue():
 
 async def refill_new_words():
     settings = await database.get_settings()
-    threshold = settings.new_words_per_day + 3
+    threshold = max(settings.new_words_per_day + 3, 5)
     current_new_count = await database.count_new_words()
     if current_new_count >= threshold:
         return
 
-    needed = max(5, (settings.new_words_per_day + 5) - current_new_count)
+    needed = max(5, threshold - current_new_count + 2)
     existing_words = await database.get_all_existing_words_list()
-    print(f"Refilling new words pool (current={current_new_count}, requesting={needed})...")
+    print(f"Refilling new words pool (current={current_new_count}, threshold={threshold}, requesting={needed})...")
     try:
         generated = await ai_logic.generate_new_b1_words(existing_words, count=needed)
     except Exception as e:
-        print(f"Failed to generate new B1-B2 words: {e}")
+        print(f"Error calling generate_new_b1_words during refill: {e}")
         return
 
     if not generated:
-        print("Warning: Gemini returned no new B1-B2 words during refill.")
+        print(f"Warning: generate_new_b1_words returned 0 words (requested={needed}).")
         return
+
+    if len(generated) < needed:
+        print(f"Warning: generate_new_b1_words returned {len(generated)} of {needed} requested words.")
 
     added_count = 0
     for item in generated:
@@ -79,6 +82,13 @@ async def generate_daily_schedule():
 
     due_words = await database.get_due_words(words_per_day) if words_per_day > 0 else []
     new_words = await database.get_new_words(new_words_per_day) if new_words_per_day > 0 else []
+    if new_words_per_day > 0 and len(new_words) < new_words_per_day:
+        print(
+            f"Not enough new words for daily schedule (have={len(new_words)}, need={new_words_per_day}). "
+            f"Retrying refill..."
+        )
+        await refill_new_words()
+        new_words = await database.get_new_words(new_words_per_day)
 
     selected_tenses = []
     if tenses_per_day > 0 and tense_weights_dict:
@@ -92,6 +102,15 @@ async def generate_daily_schedule():
                 k=tenses_per_day
             )
 
+    selected_tense_usage = []
+    if settings.tense_usage_enabled and settings.tense_usage_per_day > 0 and tense_weights_dict:
+        active_tense_names = [k for k, v in tense_weights_dict.items() if float(v) > 0]
+        if active_tense_names:
+            selected_tense_usage = [
+                random.choice(active_tense_names)
+                for _ in range(settings.tense_usage_per_day)
+            ]
+
     tasks_pool = []
     for word in due_words:
         tasks_pool.append({"task_type": "word", "item_id": word.id})
@@ -99,10 +118,13 @@ async def generate_daily_schedule():
         tasks_pool.append({"task_type": "new_word", "item_id": word.id})
     for tense_name in selected_tenses:
         tasks_pool.append({"task_type": "tense", "item_id": tense_name})
+    for tense_name in selected_tense_usage:
+        tasks_pool.append({"task_type": "tense_usage", "item_id": tense_name})
 
     print(
         f"Prepared daily tasks pool: {len(due_words)} due words, "
-        f"{len(new_words)} new words, {len(selected_tenses)} tenses."
+        f"{len(new_words)} new words, {len(selected_tenses)} tenses, "
+        f"{len(selected_tense_usage)} tense usage quizzes."
     )
 
     n_tasks = len(tasks_pool)
@@ -203,6 +225,24 @@ async def _execute_send_task(bot: Bot, user_id: int, task: dict) -> bool:
             return True
         except Exception as e:
             print(f"Failed to send tense task ({tense_name}): {e}")
+            return False
+
+    elif task["task_type"] == "tense_usage":
+        tense_name = task["item_id"]
+        settings = await database.get_settings()
+        mode = (
+            "name_to_desc"
+            if random.randint(1, 100) <= settings.tense_usage_name_to_desc_pct
+            else "desc_to_name"
+        )
+        try:
+            await handlers.send_tense_usage_quiz(bot, user_id, tense_name, mode)
+            task["status"] = "sent"
+            last_sent_time = datetime.datetime.now()
+            print(f"Sent tense usage quiz ({tense_name}, mode={mode})")
+            return True
+        except Exception as e:
+            print(f"Failed to send tense usage quiz ({tense_name}): {e}")
             return False
 
     return False

@@ -241,3 +241,68 @@ async def generate_daily_story(words: list) -> dict:
     except Exception as e:
         print(f"Error calling Gemini in generate_daily_story: {e}")
         return {"story": "", "translation": ""}
+
+
+async def generate_tense_usage_quiz(
+    tense_name: str,
+    tense_description: str,
+    all_rules: list[dict],
+    mode: str
+) -> dict:
+    other_rules = [r for r in all_rules if r["tense_name"] != tense_name]
+    rules_context = "\n".join(
+        [f"- {r['tense_name']}: {r['description']}" for r in other_rules]
+    )
+
+    if mode == "name_to_desc":
+        prompt = (
+            f"You are an English grammar teacher creating a multiple-choice quiz in Ukrainian.\n"
+            f"Target tense: \"{tense_name}\"\n"
+            f"Target tense rule: \"{tense_description}\"\n\n"
+            f"Other tenses for reference:\n{rules_context}\n\n"
+            f"Task:\n"
+            f"1. \"question\": Write a short question in Ukrainian asking what \"{tense_name}\" is used for. Plain text only, no HTML tags, no markdown.\n"
+            f"2. \"correct_answer\": Write a concise Ukrainian usage description for \"{tense_name}\" based on its rule. MUST be under 55 characters, NO parentheses, NO emojis.\n"
+            f"3. \"distractors\": Array of 3 distinct, concise Ukrainian usage descriptions for 3 OTHER tenses. Each MUST be under 55 characters, NO parentheses, NO emojis, and clearly different from the correct answer.\n"
+            f"4. \"explanation\": 1-2 short sentences in Ukrainian explaining why this usage belongs to <b>{tense_name}</b>. Use HTML <b>...</b> tags only, no markdown asterisks, no greetings, masculine gender if addressing user.\n\n"
+            f"Return ONLY a raw JSON object with keys \"question\", \"correct_answer\", \"distractors\", \"explanation\". No markdown code blocks."
+        )
+    else:
+        other_names = [r["tense_name"] for r in other_rules]
+        prompt = (
+            f"You are an English grammar teacher creating a multiple-choice quiz in Ukrainian.\n"
+            f"Target tense: \"{tense_name}\"\n"
+            f"Target tense rule: \"{tense_description}\"\n"
+            f"Other available tense names: {json.dumps(other_names)}\n\n"
+            f"Task:\n"
+            f"1. \"question\": Describe a clear, natural Ukrainian usage situation or rule for \"{tense_name}\" based on its rule WITHOUT mentioning the name \"{tense_name}\" or any English tense name. Plain text only, no HTML tags, no markdown.\n"
+            f"2. \"correct_answer\": Must be exactly \"{tense_name}\".\n"
+            f"3. \"distractors\": Array of exactly 3 OTHER tense names from the available tense names list.\n"
+            f"4. \"explanation\": 1-2 short sentences in Ukrainian explaining why this situation uses <b>{tense_name}</b>. Use HTML <b>...</b> tags only, no markdown asterisks, no greetings, masculine gender if addressing user.\n\n"
+            f"Return ONLY a raw JSON object with keys \"question\", \"correct_answer\", \"distractors\", \"explanation\". No markdown code blocks."
+        )
+
+    try:
+        model = genai.GenerativeModel(config.GEMINI_MODEL)
+        response = await model.generate_content_async(prompt)
+        data = json.loads(_clean_json_text(response.text))
+
+        question = str(data.get("question", "")).strip()
+        correct_answer = str(data.get("correct_answer", "")).strip()
+        distractors = data.get("distractors", [])
+        if not isinstance(distractors, list):
+            distractors = []
+        explanation = str(data.get("explanation", "")).strip()
+
+        options, correct_index = _shuffle_options(correct_answer, distractors)
+        return {
+            "mode": mode,
+            "question": question,
+            "options": options,
+            "correct_index": correct_index,
+            "correct_answer": correct_answer,
+            "explanation": explanation
+        }
+    except Exception as e:
+        print(f"Error calling Gemini in generate_tense_usage_quiz: {e}")
+        raise

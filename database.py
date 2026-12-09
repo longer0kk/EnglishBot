@@ -1,7 +1,7 @@
 import datetime
 import json
 from zoneinfo import ZoneInfo
-from sqlalchemy import String, Integer, DateTime, select, func
+from sqlalchemy import String, Integer, DateTime, select, func, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 import config
@@ -47,11 +47,28 @@ class BotSettings(Base):
     min_gap_minutes: Mapped[int] = mapped_column(Integer, default=config.MIN_GAP_MINUTES)
     active_start_hour: Mapped[int] = mapped_column(Integer, default=config.ACTIVE_HOURS[0])
     active_end_hour: Mapped[int] = mapped_column(Integer, default=config.ACTIVE_HOURS[1])
+    tense_usage_enabled: Mapped[int] = mapped_column(Integer, default=0)
+    tense_usage_per_day: Mapped[int] = mapped_column(Integer, default=config.TENSE_USAGE_PER_DAY)
+    tense_usage_name_to_desc_pct: Mapped[int] = mapped_column(Integer, default=config.TENSE_USAGE_NAME_TO_DESC_PCT)
 
 
 async def init_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+
+    migrations = [
+        f"ALTER TABLE bot_settings ADD COLUMN active_start_hour INTEGER DEFAULT {config.ACTIVE_HOURS[0]}",
+        f"ALTER TABLE bot_settings ADD COLUMN active_end_hour INTEGER DEFAULT {config.ACTIVE_HOURS[1]}",
+        "ALTER TABLE bot_settings ADD COLUMN tense_usage_enabled INTEGER DEFAULT 0",
+        f"ALTER TABLE bot_settings ADD COLUMN tense_usage_per_day INTEGER DEFAULT {config.TENSE_USAGE_PER_DAY}",
+        f"ALTER TABLE bot_settings ADD COLUMN tense_usage_name_to_desc_pct INTEGER DEFAULT {config.TENSE_USAGE_NAME_TO_DESC_PCT}",
+    ]
+    for stmt in migrations:
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(text(stmt))
+        except Exception:
+            pass
 
     async with async_session() as session:
         result = await session.execute(select(TenseRule))
@@ -263,6 +280,12 @@ async def get_tense_rule(tense_name: str) -> TenseRule | None:
         return result.scalar_one_or_none()
 
 
+async def get_all_tense_rules() -> list[TenseRule]:
+    async with async_session() as session:
+        result = await session.execute(select(TenseRule))
+        return list(result.scalars().all())
+
+
 async def get_db_stats() -> dict:
     async with async_session() as session:
         result = await session.execute(select(Word))
@@ -315,7 +338,10 @@ async def get_settings() -> BotSettings:
                 tense_weights=json.dumps(config.TENSE_WEIGHTS),
                 min_gap_minutes=config.MIN_GAP_MINUTES,
                 active_start_hour=config.ACTIVE_HOURS[0],
-                active_end_hour=config.ACTIVE_HOURS[1]
+                active_end_hour=config.ACTIVE_HOURS[1],
+                tense_usage_enabled=1 if config.TENSE_USAGE_ENABLED else 0,
+                tense_usage_per_day=config.TENSE_USAGE_PER_DAY,
+                tense_usage_name_to_desc_pct=config.TENSE_USAGE_NAME_TO_DESC_PCT
             )
             session.add(settings)
             await session.commit()
@@ -331,7 +357,10 @@ async def update_settings(
     tense_weights: dict = None,
     min_gap_minutes: int = None,
     active_start_hour: int = None,
-    active_end_hour: int = None
+    active_end_hour: int = None,
+    tense_usage_enabled: int = None,
+    tense_usage_per_day: int = None,
+    tense_usage_name_to_desc_pct: int = None
 ):
     async with async_session() as session:
         result = await session.execute(select(BotSettings).where(BotSettings.id == 1))
@@ -346,7 +375,10 @@ async def update_settings(
                 tense_weights=json.dumps(tense_weights) if tense_weights is not None else json.dumps(config.TENSE_WEIGHTS),
                 min_gap_minutes=min_gap_minutes if min_gap_minutes is not None else config.MIN_GAP_MINUTES,
                 active_start_hour=active_start_hour if active_start_hour is not None else config.ACTIVE_HOURS[0],
-                active_end_hour=active_end_hour if active_end_hour is not None else config.ACTIVE_HOURS[1]
+                active_end_hour=active_end_hour if active_end_hour is not None else config.ACTIVE_HOURS[1],
+                tense_usage_enabled=tense_usage_enabled if tense_usage_enabled is not None else (1 if config.TENSE_USAGE_ENABLED else 0),
+                tense_usage_per_day=tense_usage_per_day if tense_usage_per_day is not None else config.TENSE_USAGE_PER_DAY,
+                tense_usage_name_to_desc_pct=tense_usage_name_to_desc_pct if tense_usage_name_to_desc_pct is not None else config.TENSE_USAGE_NAME_TO_DESC_PCT
             )
             session.add(settings)
         else:
@@ -366,6 +398,12 @@ async def update_settings(
                 settings.active_start_hour = active_start_hour
             if active_end_hour is not None:
                 settings.active_end_hour = active_end_hour
+            if tense_usage_enabled is not None:
+                settings.tense_usage_enabled = tense_usage_enabled
+            if tense_usage_per_day is not None:
+                settings.tense_usage_per_day = tense_usage_per_day
+            if tense_usage_name_to_desc_pct is not None:
+                settings.tense_usage_name_to_desc_pct = tense_usage_name_to_desc_pct
         await session.commit()
 
 
